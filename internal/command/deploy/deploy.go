@@ -232,6 +232,8 @@ it skips the prompt. If eligibility is uncertain during a process group
 rename, flyctl can create a stopped Machine before removing the old one.
 This needs room for both Machines. For larger changes, deploy new groups
 first with --process-groups if both groups can run together.
+Replacing an existing Machine uses its current region. If deleting it
+first could prevent its replacement there, flyctl stops even with --yes.
 
 To disable colorized output and show full Docker build output, set the
 environment variable NO_COLOR=1.`

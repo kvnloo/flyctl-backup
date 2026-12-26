@@ -143,6 +143,8 @@ type machineDeployment struct {
 	stagedReplacements sync.Map
 	// updateProgress records per-planned-ID outcomes across parallel updates and retries.
 	updateProgress sync.Map
+	// A failed destroy-first DELETE can still have removed the Machine.
+	unconfirmedDeletes sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
@@ -166,6 +168,7 @@ type machineDeployment struct {
 	inventoryRegions      *flaps.RegionData
 	stageGroupChange      bool
 	retainedMachines      regionalPeers
+	replacements          replacementBatch
 	volumeRegions         map[string]bool
 	strategy              string
 	releaseId             string

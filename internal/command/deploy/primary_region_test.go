@@ -314,6 +314,7 @@ func TestDeprecatedRegionSurvivingResources(t *testing.T) {
 			require.Len(t, diff.machinesToRemove, 1)
 			require.True(t, diff.groupsNeedingMachines["app"])
 			require.NoError(t, md.checkPrimaryRegion(t.Context()))
+			require.NoError(t, md.checkReplacementRegion(t.Context(), old.ID, "xyz"))
 
 		})
 	}

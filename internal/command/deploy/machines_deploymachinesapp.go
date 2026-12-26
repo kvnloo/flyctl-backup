@@ -776,6 +776,14 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 	defer md.machineSet.ReleaseLeases(ctx) // skipcq: GO-S2307
 	md.machineSet.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
 
+	// Without recovery there is no fresh list after the release command.
+	md.beginReplacementBatch(nil)
+	for _, e := range updateEntries {
+		if e.leasableMachine.HasLease() {
+			md.recordCreateFirst(e.leasableMachine.Machine(), e.launchInput.Config)
+		}
+	}
+
 	fmt.Fprintf(md.io.Out, "Updating existing machines in '%s' with %s strategy\n", md.colorize.Bold(md.app.Name), md.strategy)
 
 	switch md.strategy {
@@ -872,7 +880,8 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 		newCanaryAppState := newAppState
 		newCanaryAppState.Machines = []*fly.Machine{canaryMach}
 
-		if err := md.updateMachinesWRecovery(ctx, &canaryAppState, &canaryAppState, &newCanaryAppState, nil, updateMachineSettings{
+		if err := md.updateMachinesWRecovery(ctx, &canaryAppState, oldAppState, &newCanaryAppState, nil, updateMachineSettings{
+			canaryPeers:      newAppState.Machines,
 			pushForward:      true,
 			skipHealthChecks: md.skipHealthChecks,
 			skipSmokeChecks:  md.skipSmokeChecks,
@@ -963,6 +972,9 @@ func (md *machineDeployment) updateUsingImmediateStrategy(parentCtx context.Cont
 	if md.maxConcurrent > 0 {
 		updatesPool = updatesPool.WithMaxGoroutines(md.maxConcurrent)
 	}
+	if md.maxConcurrent == 1 {
+		parentCtx = withSerialPeers(parentCtx, updateEntries)
+	}
 
 	for i, e := range updateEntries {
 		eCtx := statuslogger.NewContext(parentCtx, sl.Line(i))
@@ -1003,12 +1015,19 @@ func (md *machineDeployment) updateUsingImmediateStrategy(parentCtx context.Cont
 
 		updatesPool.Go(func(_ context.Context) error {
 			statusRunning()
+			previous := e.leasableMachine.Machine()
 			if err := md.updateMachine(eCtx, e, sl.Line(i)); err != nil {
+				// Immediate keeps processing after errors. Recheck a failed
+				// in-place update only if it never entered replacement.
+				if e.previousMachine != nil {
+					md.replacements.completed(eCtx, previous, previous, false)
+				}
 				tracing.RecordError(eCtx, span, err, "failed to update machine")
 				statusFailure(err)
 
 				return err
 			}
+			md.replacements.completed(eCtx, previous, e.leasableMachine.Machine(), e.leasableMachine.HasLease())
 			statusSuccess()
 
 			return nil
@@ -1058,6 +1077,9 @@ func (md *machineDeployment) updateUsingRollingStrategy(parentCtx context.Contex
 			return e.leasableMachine.Machine().State != "started"
 		})
 
+		// Reserve each group's status lines before the groups run concurrently.
+		coldIdx, warmIdx := startIdx, startIdx+len(coldMachines)
+		startIdx += len(entries)
 		groupsPool.Go(func(ctx context.Context) (err error) {
 			defer func() {
 				if err != nil {
@@ -1066,7 +1088,6 @@ func (md *machineDeployment) updateUsingRollingStrategy(parentCtx context.Contex
 			}()
 			eg, ctx := errgroup.WithContext(ctx)
 
-			coldIdx := startIdx
 			if len(coldMachines) > 0 {
 				eg.Go(func() error {
 					// Capping the size just in case, it may be okay to stop all of them at once.
@@ -1075,9 +1096,7 @@ func (md *machineDeployment) updateUsingRollingStrategy(parentCtx context.Contex
 					return md.updateEntriesGroup(ctx, group, coldMachines, sl, coldIdx, chunk)
 				})
 			}
-			startIdx += len(coldMachines)
 
-			warmIdx := startIdx
 			if len(warmMachines) > 0 {
 				eg.Go(func() error {
 					// Since these machines are still receiving traffic, the chunk size here is more conservative (lower)
@@ -1087,13 +1106,16 @@ func (md *machineDeployment) updateUsingRollingStrategy(parentCtx context.Contex
 					return md.updateEntriesGroup(ctx, group, warmMachines, sl, warmIdx, chunk)
 				})
 			}
-			startIdx += len(warmMachines)
 
 			return eg.Wait()
 		})
 	}
 
 	err := groupsPool.Wait()
+	// Report a real interruption once, alongside any cutover errors.
+	if parentCtx.Err() == context.Canceled {
+		err = errors.Join(err, parentCtx.Err())
+	}
 	if err != nil {
 		tracing.RecordErrorEvent(groupsCtx, span, err)
 	}
@@ -1119,6 +1141,8 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 	))
 	defer span.End()
 
+	serialCtx := withSerialPeers(parentCtx, entries)
+
 	poolCtx, cancelUpdates := context.WithCancelCause(parentCtx)
 	defer cancelUpdates(fmt.Errorf("process group updates finished: %w", context.Canceled))
 	updatePool := pool.New().
@@ -1128,7 +1152,12 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 		WithCancelOnError()
 
 	for idx, e := range entries {
-		eCtx := statuslogger.NewContext(parentCtx, sl.Line(startIdx+idx))
+		// Only the first update runs alone when the rest can overlap.
+		eCtx := parentCtx
+		if idx == 0 || poolSize == 1 {
+			eCtx = serialCtx
+		}
+		eCtx = statuslogger.NewContext(eCtx, sl.Line(startIdx+idx))
 		fmtID := e.leasableMachine.FormattedMachineId()
 		span.SetAttributes(attribute.String("state", e.leasableMachine.Machine().State))
 
@@ -1175,6 +1204,11 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 		}
 		updateFunc := func(poolCtx context.Context) (err error) {
 			defer func() {
+				// Filter sibling cancellations before the pool joins errors.
+				// A different worker may still report a failed replacement.
+				if parentCtx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+					err = nil
+				}
 				if err != nil {
 					cancelUpdates(err)
 				}
@@ -1190,12 +1224,15 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 				tracing.RecordCancellation(poolCtx, span)
 				statusSkipped()
 
-				return poolCtx.Err()
+				// A skipped update adds no error of its own. The worker
+				// that stopped the pool reports the original failure.
+				return parentCtx.Err()
 			default:
 				statusRunning()
 			}
 
-			launchBasisState := e.leasableMachine.Machine().State
+			previous := e.leasableMachine.Machine()
+			launchBasisState := previous.State
 			if err := md.updateMachine(ctx, e, sl.Line(startIdx+idx)); err != nil {
 				statusFailure(err)
 				tracing.RecordError(ctx, span, err, "failed to update machine")
@@ -1209,6 +1246,7 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 				return err
 			}
 
+			md.replacements.completed(ctx, previous, e.leasableMachine.Machine(), e.leasableMachine.HasLease())
 			statusSuccess()
 
 			return nil
@@ -1241,7 +1279,11 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	defer span.End()
 
 	lm := e.leasableMachine
-	if len(lm.Machine().GetConfig().Mounts) == 0 && len(e.launchInput.Config.Mounts) == 0 && e.launchInput.Config.Spot == nil {
+	// The previous version only applies to in-place updates. Never use
+	// the original as a peer after a lost DELETE or failed launch.
+	e.previousMachine = nil
+	delete(serialPeers(ctx), lm.Machine().ID)
+	if canCreateFirst(lm.Machine().GetConfig(), e.launchInput.Config) {
 		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
 		if err != nil {
 			return err
@@ -1252,7 +1294,11 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	}
 
 	// Volumes can require detachment first, and spot Machines cannot be created stopped.
+	if err := md.checkReplacementRegion(ctx, lm.Machine().ID, e.launchInput.Region); err != nil {
+		return err
+	}
 	if err := lm.Destroy(ctx, true); err != nil {
+		md.unconfirmedDeletes.Store(lm.Machine().ID, true)
 		return err
 	}
 
@@ -1456,6 +1502,7 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 	}
 	launchInput.LeaseTTL = int(ttl.Seconds())
 
+	canary := launchInput.Config.Metadata["fly_canary"] == "true"
 	m, recovered, err := md.launchGroupMachine(ctx, *launchInput)
 	if err != nil {
 		releaseMachineExists := md.releaseCommandMachine != nil && !md.releaseCommandMachine.IsEmpty()
@@ -1463,6 +1510,10 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 		if m == nil {
 			return nil, err
 		}
+	} else if !canary {
+		// Both first and HA Machines launch serially before updates. Temporary
+		// canaries launch concurrently and are removed before updates.
+		md.retainMachineRegion(m.Machine)
 	}
 	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(ctx))
 	lm := &groupMachine{

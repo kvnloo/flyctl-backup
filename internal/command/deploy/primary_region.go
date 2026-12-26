@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
+	"sync"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -55,10 +55,8 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 	}
 
 	// Don't warn when we already know of a resource that will stay there.
-	for _, r := range md.retainedMachines {
-		if r == region {
-			return nil
-		}
+	if md.retainedMachines.hasPeer("", region) {
+		return nil
 	}
 	for _, lm := range md.machineSet.GetMachines() {
 		m := lm.Machine()
@@ -120,19 +118,18 @@ func (md *machineDeployment) checkGroupRemoval(ctx context.Context, diff Process
 		return nil
 	}
 
-	md.volumeRegions = nil
+	md.beginReplacementBatch(nil)
 	deprecated, err := md.checkRegion(ctx, region, true)
 	if ctx.Err() != nil || (err == nil && !deprecated) {
 		return ctx.Err()
 	}
-	peers := make(regionalPeers)
-	maps.Copy(peers, md.retainedMachines)
+	peers := md.replacements.peers
 	for _, lm := range md.machineSet.GetMachines() {
-		if m := lm.Machine(); persistentMachine(m) && diff.groupsToRemove[m.ProcessGroup()] == 0 {
-			peers[m.ID] = m.Region
+		if m := lm.Machine(); diff.groupsToRemove[m.ProcessGroup()] == 0 {
+			peers.recordUnleased(m)
 		}
 	}
-	if md.confirmPeer(ctx, peers, region) || ctx.Err() != nil {
+	if md.confirmPeer(ctx, peers, "", region) || ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
@@ -158,7 +155,16 @@ func (md *machineDeployment) loadRegions(ctx context.Context) {
 // An optional warning can be skipped on lookup failure. Before deleting a
 // Machine we need either an open region or evidence that a resource stays.
 func (md *machineDeployment) checkRegion(ctx context.Context, region string, removing bool) (bool, error) {
-	md.loadRegions(ctx)
+	if removing {
+		md.replacements.regions.Do(func() {
+			md.loadRegions(ctx)
+			if md.inventoryRegions == nil {
+				md.replacements.regionCause = context.Cause(ctx)
+			}
+		})
+	} else {
+		md.loadRegions(ctx)
+	}
 	var match *fly.Region
 	if md.inventoryRegions != nil {
 		for _, r := range md.inventoryRegions.Regions {
@@ -179,7 +185,7 @@ func (md *machineDeployment) checkRegion(ctx context.Context, region string, rem
 	}
 	if match == nil {
 		err := fmt.Errorf("could not verify whether region %s accepts new Machines before removing existing ones", region)
-		return false, flyerr.WithSuggestion(err, "Check `fly platform regions` and retry. If the groups can run together, deploy the new group first with `fly deploy --process-groups NEW_GROUP` and verify it with `fly status`.")
+		return false, flyerr.WithSuggestion(err, "Check `fly platform regions` and retry when the catalog is available. Changing `--primary-region` does not move existing Machines.")
 	}
 
 	return true, nil
@@ -199,50 +205,24 @@ func createdVolumeRegions(volumes []fly.Volume) map[string]bool {
 // Removing the last mount skips setVolumes. A volume still attached to a
 // Machine may already be scheduled for deletion and no longer count.
 func (md *machineDeployment) hasRegionalVolume(ctx context.Context, region string) bool {
-	if md.volumeRegions == nil {
+	md.replacements.volumes.Do(func() {
+		if md.volumeRegions != nil {
+			return
+		}
 		scoped := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 		lookup, cancel := context.WithTimeout(fly.WithoutHTTPRetries(scoped), 2*time.Second)
 		defer cancel()
 		if volumes, err := md.flapsClient.GetVolumes(lookup, md.app.Name); err == nil {
 			md.volumeRegions = createdVolumeRegions(volumes)
+		} else {
+			md.replacements.volumeCause = context.Cause(ctx)
 		}
-	}
+	})
 
 	return md.volumeRegions[region]
 }
 
 const replacementRegionAdvice = "Changing `--primary-region` won't move existing Machines. Check `fly status`. If another Machine stays in this region, retry after its update finishes. Otherwise choose a destination with `fly platform regions` and migrate the affected Machines and volumes."
-
-type regionalPeers map[string]string
-
-func (md *machineDeployment) retainMachineRegion(m *fly.Machine) {
-	if persistentMachine(m) {
-		if md.retainedMachines == nil {
-			md.retainedMachines = make(regionalPeers)
-		}
-		md.retainedMachines[m.ID] = m.Region
-	}
-}
-
-func (md *machineDeployment) confirmPeer(ctx context.Context, peers regionalPeers, region string) bool {
-	scoped := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
-	lookup, cancel := context.WithTimeout(fly.WithoutHTTPRetries(scoped), 2*time.Second)
-	defer cancel()
-	for id, current := range peers {
-		if lookup.Err() != nil {
-			break
-		}
-		if current != region {
-			continue
-		}
-		m, err := md.flapsClient.Get(lookup, md.app.Name, id)
-		if err == nil && lookup.Err() == nil && persistentMachine(m) && m.ID == id && m.Region == region {
-			return true
-		}
-	}
-
-	return false
-}
 
 func regionAdvice(ctx context.Context) string {
 	const choose = "Choose a region from `fly platform regions`. "
