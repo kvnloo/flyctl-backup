@@ -21,7 +21,7 @@ import (
 
 func TestDeprecatedRegionReplacement(t *testing.T) {
 	for _, retries := range []int{0, 1} {
-		for _, kind := range []string{"spot", "detach", "create first", "lookup failed", "retained volume"} {
+		for _, kind := range []string{"spot", "detach", "detach allowed", "create first", "lookup failed", "retained volume"} {
 			if retries != 0 && kind == "retained volume" {
 				continue
 			}
@@ -42,7 +42,7 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				case "spot", "lookup failed":
 					old.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
 					md.appConfig.HostDedicationID = "new-host"
-				case "detach", "retained volume":
+				case "detach", "detach allowed", "retained volume":
 					old.Config.Mounts = []fly.MachineMount{{Volume: "vol_old", Name: "data", Path: "/data"}}
 				case "create first":
 					md.appConfig.HostDedicationID = "new-host"
@@ -79,9 +79,28 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 					calls = append(calls, "destroy")
 					return nil
 				}
+				client.WaitFunc = func(context.Context, string, string, ...flaps.WaitOption) error {
+					calls = append(calls, "wait")
+
+					return nil
+				}
+				client.StartFunc = func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
+					calls = append(calls, "start")
+
+					return &fly.MachineStartResponse{}, nil
+				}
+				client.UncordonFunc = func(context.Context, string, string, string) error {
+					calls = append(calls, "uncordon")
+
+					return nil
+				}
 				client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
 					calls = append(calls, "launch:"+in.Region)
-					if kind == "retained volume" {
+					if kind == "detach" || kind == "detach allowed" {
+						require.True(t, in.SkipLaunch && in.SkipServiceRegistration)
+						require.Empty(t, in.Config.Mounts)
+					}
+					if kind == "retained volume" || kind == "detach allowed" {
 						return &fly.Machine{ID: "replacement", Config: in.Config, LeaseNonce: "new-lease"}, nil
 					}
 					return nil, refusal
@@ -94,6 +113,13 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				require.Equal(t, "xyz", input.Region)
 				err = md.updateExistingMachines(ctx, []*machineUpdateEntry{{leasableMachine: md.machineSet.GetMachines()[0], launchInput: input}})
 				switch kind {
+				case "detach allowed":
+					require.NoError(t, err)
+					require.Equal(t, []string{"regions", "launch:xyz", "wait", "destroy", "start", "uncordon", "release"}, calls)
+					return
+				case "detach":
+					require.ErrorIs(t, err, refusal)
+					require.Equal(t, []string{"regions", "launch:xyz", "release"}, calls)
 				case "retained volume":
 					require.NoError(t, err)
 					require.Equal(t, []string{"regions", "destroy", "launch:xyz", "release"}, calls)

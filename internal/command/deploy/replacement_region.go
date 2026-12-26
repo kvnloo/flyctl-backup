@@ -133,6 +133,7 @@ type replacementBatch struct {
 
 func (md *machineDeployment) beginReplacementBatch(live map[string]*fly.Machine) {
 	md.refreshRetainedMachines(live)
+	md.inventoryRegions = nil
 	md.volumeRegions = nil
 	md.replacements = replacementBatch{peers: make(regionalPeers)}
 }

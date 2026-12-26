@@ -1283,7 +1283,22 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	// the original as a peer after a lost DELETE or failed launch.
 	e.previousMachine = nil
 	delete(serialPeers(ctx), lm.Machine().ID)
-	if canCreateFirst(lm.Machine().GetConfig(), e.launchInput.Config) {
+	current, desired := lm.Machine().GetConfig(), e.launchInput.Config
+	createFirst := canCreateFirst(current, desired)
+	if !createFirst {
+		if err := md.checkReplacementRegion(ctx, lm.Machine().ID, e.launchInput.Region); err != nil {
+			// When dropping a mount the replacement doesn't need the old
+			// disk. Let a real stopped launch settle uncertain admission.
+			// Never overlap Spot workers or attempt to share an attached disk.
+			var blocked *unrecoverableError
+			if ctx.Err() != nil || !errors.As(err, &blocked) || len(current.Mounts) == 0 ||
+				len(desired.Mounts) != 0 || len(desired.Volumes) != 0 || desired.Spot != nil {
+				return err
+			}
+			createFirst = true
+		}
+	}
+	if createFirst {
 		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
 		if err != nil {
 			return err
@@ -1294,9 +1309,6 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	}
 
 	// Volumes can require detachment first, and spot Machines cannot be created stopped.
-	if err := md.checkReplacementRegion(ctx, lm.Machine().ID, e.launchInput.Region); err != nil {
-		return err
-	}
 	if err := lm.Destroy(ctx, true); err != nil {
 		md.unconfirmedDeletes.Store(lm.Machine().ID, true)
 		return err
