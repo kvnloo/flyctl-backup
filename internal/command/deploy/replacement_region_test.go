@@ -38,7 +38,6 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				md.img, md.deployRetries = "new", retries
 				md.maxConcurrent, md.maxUnavailable = 1, 1
 				md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, deploymentLeaseRefreshDelay(time.Minute), time.Second
-				md.skipSmokeChecks, md.skipHealthChecks = true, true
 				switch kind {
 				case "spot", "lookup failed":
 					old.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
@@ -72,7 +71,13 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				client.AcquireLeaseFunc = func(context.Context, string, string, *int) (*fly.MachineLease, error) {
 					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "held"}}, nil
 				}
-				client.ReleaseLeaseFunc = func(context.Context, string, string, string) error {
+				client.ReleaseLeaseFunc = func(_ context.Context, _, id, nonce string) error {
+					if kind == "detach allowed" && id == old.ID {
+						require.Equal(t, "held", nonce)
+						calls = append(calls, "release:original")
+
+						return nil
+					}
 					calls = append(calls, "release")
 					return nil
 				}
@@ -116,7 +121,12 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				switch kind {
 				case "detach allowed":
 					require.NoError(t, err)
-					require.Equal(t, []string{"regions", "launch:xyz", "wait", "destroy", "start", "uncordon", "release"}, calls)
+					want := []string{"regions", "launch:xyz", "wait", "destroy", "start", "uncordon", "release"}
+					if retries > 0 {
+						// Recovery releases the batch's original lease as well.
+						want = append(want, "release:original")
+					}
+					require.Equal(t, want, calls)
 					return
 				case "detach":
 					require.ErrorIs(t, err, refusal)
