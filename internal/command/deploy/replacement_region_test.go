@@ -21,7 +21,7 @@ import (
 
 func TestDeprecatedRegionReplacement(t *testing.T) {
 	for _, retries := range []int{0, 1} {
-		for _, kind := range []string{"spot", "detach", "detach allowed", "detach interrupted", "detach canceled", "create first", "lookup failed", "retained volume"} {
+		for _, kind := range []string{"spot", "detach", "detach allowed", "detach interrupted", "detach canceled", "detach auto", "create first", "lookup failed", "volume failed", "retained volume"} {
 			if retries != 0 && kind == "retained volume" {
 				continue
 			}
@@ -40,11 +40,12 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				md.maxConcurrent, md.maxUnavailable = 1, 1
 				md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, deploymentLeaseRefreshDelay(time.Minute), time.Second
 				switch kind {
-				case "spot", "lookup failed":
+				case "spot", "lookup failed", "volume failed":
 					old.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
 					md.appConfig.HostDedicationID = "new-host"
-				case "detach", "detach allowed", "detach interrupted", "detach canceled", "retained volume":
+				case "detach", "detach allowed", "detach interrupted", "detach canceled", "detach auto", "retained volume":
 					old.Config.Mounts = []fly.MachineMount{{Volume: "vol_old", Name: "data", Path: "/data"}}
+					old.Config.AutoDestroy = kind == "detach auto"
 				case "create first":
 					md.appConfig.HostDedicationID = "new-host"
 				}
@@ -63,10 +64,15 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 					}
 					return deprecatedRegions, nil
 				}
+				inventoryErr := errors.New("volume inventory unavailable")
 				client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) {
+					if kind == "volume failed" {
+						return nil, inventoryErr
+					}
 					if kind == "retained volume" {
 						return []fly.Volume{{ID: "vol_old", Region: "xyz", State: "created"}}, nil
 					}
+
 					return []fly.Volume{{Region: "ord", State: "created"}, {Region: "xyz", State: "waiting_for_detach"}}, nil
 				}
 				client.AcquireLeaseFunc = func(context.Context, string, string, *int) (*fly.MachineLease, error) {
@@ -83,8 +89,29 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 
 					return nil
 				}
+				var staged *fly.Machine
+				client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+					if staged != nil && id == staged.ID {
+						return staged, nil
+					}
+
+					return nil, flaps.ErrFlapsNotFound
+				}
 				client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error {
+					if kind == "detach allowed" {
+						// A sibling checking while DELETE is in flight must be
+						// able to verify the new ID, never the mounted original.
+						if err := md.checkReplacementRegion(ctx, "sibling", "xyz"); err != nil {
+							return err
+						}
+						staged.State = fly.MachineStateDestroyed
+						if md.checkReplacementRegion(ctx, "sibling", "xyz") == nil {
+							return errors.New("sibling relied on a destroyed replacement")
+						}
+						staged.State = fly.MachineStateStopped
+					}
 					calls = append(calls, "destroy")
+
 					return nil
 				}
 				client.WaitFunc = func(context.Context, string, string, ...flaps.WaitOption) error {
@@ -92,7 +119,6 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 
 					return nil
 				}
-				var staged *fly.Machine
 				client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
 					if id == "replacement" && nonce == "new-lease" {
 						if kind == "detach canceled" {
@@ -135,7 +161,7 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 						require.Equal(t, old.ID, in.Config.Metadata[stagedGroupKey])
 					}
 					if kind == "retained volume" || kind == "detach allowed" || kind == "detach interrupted" || kind == "detach canceled" {
-						staged = &fly.Machine{ID: "replacement", Config: in.Config, LeaseNonce: "new-lease", Version: "v2", Cordoned: in.SkipServiceRegistration, State: "stopped"}
+						staged = &fly.Machine{ID: "replacement", Region: in.Region, Config: in.Config, LeaseNonce: "new-lease", Version: "v2", Cordoned: in.SkipServiceRegistration, State: "stopped"}
 
 						return staged, nil
 					}
@@ -148,9 +174,13 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, input.RequiresReplacement)
 				require.Equal(t, "xyz", input.Region)
+				require.Equal(t, kind == "detach auto", input.Config.AutoDestroy)
 				err = md.updateExistingMachines(ctx, []*machineUpdateEntry{{leasableMachine: md.machineSet.GetMachines()[0], launchInput: input}})
 				require.Empty(t, input.Config.Metadata[stagedGroupKey], "the next retry may take a different path")
 				switch kind {
+				case "volume failed":
+					require.Equal(t, []string{"regions", "release"}, calls)
+					require.ErrorIs(t, err, inventoryErr)
 				case "detach canceled":
 					require.NotContains(t, calls, "destroy")
 					require.ErrorIs(t, err, context.Canceled)
@@ -919,6 +949,25 @@ func TestDeprecatedRegionStaleVolume(t *testing.T) {
 	client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
 	md.beginReplacementBatch(nil)
 	require.ErrorContains(t, md.checkReplacementRegion(t.Context(), "target", "xyz"), "deprecated region xyz")
+}
+
+func TestDeprecatedRegionVolumeFailureWithPeer(t *testing.T) {
+	md := testMachineDeploymentForSetMachines(t, "immediate", nil, nil)
+	client := md.flapsClient.(*mock.FlapsClient)
+	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+	failure := errors.New("inventory failed")
+	client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) {
+		return []fly.Volume{{Region: "xyz", State: "created"}}, failure
+	}
+	peer := testFlyLaunchMachine("peer")
+	peer.Region = "xyz"
+	client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) { return peer, nil }
+	md.beginReplacementBatch(nil)
+	md.replacements.peers.recordUnleased(peer)
+	require.NoError(t, md.checkReplacementRegion(t.Context(), "target", "xyz"))
+	peer.State = fly.MachineStateDestroyed
+	require.ErrorIs(t, md.checkReplacementRegion(t.Context(), "target", "xyz"), failure)
+	require.NoError(t, md.checkReplacementRegion(t.Context(), "target", "ord"))
 }
 
 func TestDeprecatedRegionConcurrentReplacements(t *testing.T) {

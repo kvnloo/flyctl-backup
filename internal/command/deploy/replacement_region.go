@@ -127,6 +127,7 @@ func serialPeers(ctx context.Context) regionalPeers {
 type replacementBatch struct {
 	regions, volumes         sync.Once
 	regionCause, volumeCause error
+	volumeErr                error
 	mu                       sync.Mutex
 	peers                    regionalPeers
 }
@@ -151,10 +152,13 @@ func (md *machineDeployment) recordCreateFirst(m *fly.Machine, desired *fly.Mach
 func (b *replacementBatch) cutover(originalID string, next *fly.Machine) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.peers[originalID]; ok {
-		delete(b.peers, originalID)
-		b.peers.recordUnleased(next)
+	// A mounted original isn't a peer until the detach fallback has
+	// actually staged a replacement. Always publish the new identity.
+	if b.peers == nil {
+		b.peers = make(regionalPeers)
 	}
+	delete(b.peers, originalID)
+	b.peers.recordUnleased(next)
 }
 
 // A successful in-place update keeps its lease through the batch. A new
@@ -213,6 +217,10 @@ func (md *machineDeployment) checkReplacementRegion(ctx context.Context, id, reg
 	// retry decision whichever group finishes first.
 	if cause := errors.Join(md.replacements.regionCause, md.replacements.volumeCause); cause != nil {
 		return fmt.Errorf("could not verify whether region %s accepts new Machines: %w", region, cause)
+	}
+	if lookupErr := md.replacements.volumeErr; lookupErr != nil {
+		err := fmt.Errorf("could not verify volumes in region %s before replacing Machine %s: %w", region, id, lookupErr)
+		return &unrecoverableError{err: flyerr.WithSuggestion(err, replacementRegionAdvice)}
 	}
 	if err != nil {
 		return &unrecoverableError{err: err}

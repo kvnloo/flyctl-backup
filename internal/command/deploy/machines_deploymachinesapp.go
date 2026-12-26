@@ -1290,10 +1290,10 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 		if err := md.checkReplacementRegion(ctx, lm.Machine().ID, e.launchInput.Region); err != nil {
 			// When dropping a mount the replacement doesn't need the old
 			// disk. Let a real stopped launch settle uncertain admission.
-			// Never overlap Spot workers or attempt to share an attached disk.
+			// A temporary Machine is not a durable replacement for the original.
 			var blocked *unrecoverableError
 			if ctx.Err() != nil || !errors.As(err, &blocked) || len(current.Mounts) == 0 ||
-				len(desired.Mounts) != 0 || len(desired.Volumes) != 0 || desired.Spot != nil {
+				len(desired.Mounts) != 0 || len(desired.Volumes) != 0 || desired.Spot != nil || desired.AutoDestroy {
 				return err
 			}
 			createFirst = true

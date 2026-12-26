@@ -213,6 +213,7 @@ func (md *machineDeployment) hasRegionalVolume(ctx context.Context, region strin
 			md.volumeRegions = createdVolumeRegions(volumes)
 		} else {
 			md.replacements.volumeCause = context.Cause(ctx)
+			md.replacements.volumeErr = err
 		}
 	})
 
