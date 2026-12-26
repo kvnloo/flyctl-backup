@@ -79,6 +79,7 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 						return nil
 					}
 					calls = append(calls, "release")
+
 					return nil
 				}
 				client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error {
@@ -109,6 +110,7 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 					if kind == "retained volume" || kind == "detach allowed" {
 						return &fly.Machine{ID: "replacement", Config: in.Config, LeaseNonce: "new-lease"}, nil
 					}
+
 					return nil, refusal
 				}
 				require.NoError(t, md.setMachinesForDeployment(ctx))
@@ -127,6 +129,7 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 						want = append(want, "release:original")
 					}
 					require.Equal(t, want, calls)
+
 					return
 				case "detach":
 					require.ErrorIs(t, err, refusal)
