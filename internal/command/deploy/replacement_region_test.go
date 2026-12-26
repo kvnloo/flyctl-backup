@@ -780,7 +780,11 @@ func TestDeprecatedRegionInterruptedGroup(t *testing.T) {
 	for _, lookup := range []string{"regions", "volumes"} {
 		for _, cause := range []error{errors.New("update failed"), &unrecoverableError{err: errors.New("machine check failed")}} {
 			t.Run(lookup+"/"+cause.Error(), func(t *testing.T) {
-				md := testMachineDeploymentForSetMachines(t, "rolling", nil, nil)
+				old := testFlyLaunchMachine("b")
+				old.Region = "xyz"
+				old.Config.Mounts = []fly.MachineMount{{Volume: "vol_old", Name: "data", Path: "/data"}}
+				md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old}, nil)
+				require.NoError(t, md.setMachinesForDeployment(t.Context()))
 				client := md.flapsClient.(*mock.FlapsClient)
 				owner, cancel := context.WithCancelCause(t.Context())
 				defer cancel(nil)
@@ -806,6 +810,18 @@ func TestDeprecatedRegionInterruptedGroup(t *testing.T) {
 				require.NotErrorIs(t, err, context.Canceled)
 				var fatal *unrecoverableError
 				require.Equal(t, errors.As(cause, &fatal), errors.As(err, &fatal))
+
+				// Dropping the last mount allows staging on a local region
+				// refusal, never on another group's failed health check.
+				client.LaunchFunc = func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+					t.Error("staged a replacement after a shared lookup was interrupted")
+					return nil, errors.New("unexpected launch")
+				}
+				entry := &machineUpdateEntry{
+					leasableMachine: md.machineSet.GetMachines()[0],
+					launchInput:     &fly.LaunchMachineInput{Region: old.Region, Config: &fly.MachineConfig{}},
+				}
+				require.ErrorIs(t, md.updateMachineByReplace(t.Context(), entry), cause)
 			})
 		}
 	}
