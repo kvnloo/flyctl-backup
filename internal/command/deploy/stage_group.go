@@ -114,13 +114,17 @@ func (md *machineDeployment) stageGroup(ctx context.Context, name string, origin
 	if err := md.flapsClient.Uncordon(activate, md.app.Name, m.ID, m.LeaseNonce); err != nil {
 		return lm, fmt.Errorf("uncordoning staged Machine %s: %w", m.ID, err)
 	}
-	// A future manual cordon must not look like an interrupted rename.
-	cleanup, done := context.WithTimeout(fly.WithoutHTTPRetries(activate), 2*time.Second)
-	defer done()
-	if err := md.flapsClient.DeleteMetadata(cleanup, md.app.Name, m.ID, stagedGroupKey); err != nil {
-		fmt.Fprintf(md.io.ErrOut, "Warning: Machine %s is active but its staging marker could not be cleared: %v\n", m.ID, err)
-	}
+	md.clearStageMarker(activate, m.ID)
 	lm.skipLaunch = false
 
 	return lm, nil
+}
+
+// A future manual cordon must not look like an interrupted cutover.
+func (md *machineDeployment) clearStageMarker(ctx context.Context, id string) {
+	cleanup, done := context.WithTimeout(fly.WithoutHTTPRetries(ctx), 2*time.Second)
+	defer done()
+	if err := md.flapsClient.DeleteMetadata(cleanup, md.app.Name, id, stagedGroupKey); err != nil {
+		fmt.Fprintf(md.io.ErrOut, "Warning: Machine %s was uncordoned but its staging marker could not be cleared: %v\n", id, err)
+	}
 }

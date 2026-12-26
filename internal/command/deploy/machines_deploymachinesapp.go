@@ -1296,6 +1296,7 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 				return err
 			}
 			createFirst = true
+			desired.Metadata = lo.Assign(desired.Metadata, map[string]string{stagedGroupKey: lm.Machine().ID})
 		}
 	}
 	if createFirst {
@@ -1309,7 +1310,16 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	}
 
 	// Volumes can require detachment first, and spot Machines cannot be created stopped.
-	if err := lm.Destroy(ctx, true); err != nil {
+	// Respect cancellation until DELETE. After that point another group's
+	// failure must not cancel the only attempt to replace this Machine.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx = context.WithoutCancel(ctx)
+	remove, stop := context.WithTimeout(ctx, DefaultWaitTimeout)
+	err := lm.Destroy(remove, true)
+	stop()
+	if err != nil {
 		md.unconfirmedDeletes.Store(lm.Machine().ID, true)
 		return err
 	}
@@ -1320,6 +1330,8 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	// while we wait for its state and/or health checks
 	e.launchInput.LeaseTTL = int(md.waitTimeout.Seconds())
 
+	ctx, cancel := context.WithTimeout(ctx, DefaultWaitTimeout)
+	defer cancel()
 	newMachineRaw, err := md.launchPlannedMachine(ctx, *e.launchInput)
 	if err != nil {
 		return err

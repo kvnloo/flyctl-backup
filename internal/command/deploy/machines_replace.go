@@ -65,6 +65,8 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 
 	replacement := *stage.machine
+	detaching := input.Config.Metadata[stagedGroupKey] == originalID && originalID != ""
+	changed := false
 	if replacement.LeaseNonce == "" {
 		var lease *fly.MachineLease
 		var err error
@@ -81,12 +83,16 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 			return nil, err
 		}
 		replacement.LeaseNonce = lease.Data.Nonce
+		changed = detaching && (replacement.Version == "" || lease.Data.Version != replacement.Version)
 		expiresAt = time.Unix(lease.Data.ExpiresAt, 0)
 		stage.launchErr = nil
 	}
 	stage.machine.LeaseNonce = ""
 	lm := machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, &replacement, false, expiresAt)
 	defer releaseLease(ctx, lm)
+	if changed {
+		return nil, &unrecoverableError{err: fmt.Errorf("staged Machine %s changed before cutover", replacement.ID)}
+	}
 	if md.leaseDelayBetween > 0 {
 		lm.StartBackgroundLeaseRefresh(context.WithoutCancel(ctx), md.leaseTimeout, md.leaseDelayBetween)
 	}
@@ -110,6 +116,11 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
+	if detaching {
+		if _, err := md.renewGroupLease(ctx, &replacement); err != nil {
+			return nil, err
+		}
+	}
 	md.replacements.cutover(originalID, &replacement)
 	if !stage.destroyed {
 		destroy := func(ctx context.Context) error {
@@ -154,18 +165,38 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 
 	if !input.SkipLaunch && !stage.started {
+		if detaching {
+			if _, err := md.renewGroupLease(ctx, stage.machineWithLease(replacement.LeaseNonce)); err != nil {
+				return nil, err
+			}
+		}
 		if _, err := md.flapsClient.Start(ctx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
 			return nil, fmt.Errorf("starting replacement Machine %s: %w", replacement.ID, err)
 		}
 		stage.started = true
 	}
+	if detaching {
+		if _, err := md.renewGroupLease(ctx, stage.machineWithLease(replacement.LeaseNonce)); err != nil {
+			return nil, err
+		}
+	}
 	if err := md.flapsClient.Uncordon(ctx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
 		return nil, fmt.Errorf("uncordoning replacement Machine %s: %w", replacement.ID, err)
 	}
 	accepted := *stage.machine
+	if detaching {
+		md.clearStageMarker(ctx, replacement.ID)
+	}
 	accepted.LeaseNonce = ""
 	accepted.Cordoned = false
 	md.stagedReplacements.Delete(originalID)
 
 	return &accepted, nil
+}
+
+func (s *stagedReplacement) machineWithLease(nonce string) *fly.Machine {
+	m := *s.machine
+	m.LeaseNonce = nonce
+
+	return &m
 }

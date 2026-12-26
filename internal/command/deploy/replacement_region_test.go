@@ -21,7 +21,7 @@ import (
 
 func TestDeprecatedRegionReplacement(t *testing.T) {
 	for _, retries := range []int{0, 1} {
-		for _, kind := range []string{"spot", "detach", "detach allowed", "create first", "lookup failed", "retained volume"} {
+		for _, kind := range []string{"spot", "detach", "detach allowed", "detach interrupted", "create first", "lookup failed", "retained volume"} {
 			if retries != 0 && kind == "retained volume" {
 				continue
 			}
@@ -42,7 +42,7 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				case "spot", "lookup failed":
 					old.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
 					md.appConfig.HostDedicationID = "new-host"
-				case "detach", "detach allowed", "retained volume":
+				case "detach", "detach allowed", "detach interrupted", "retained volume":
 					old.Config.Mounts = []fly.MachineMount{{Volume: "vol_old", Name: "data", Path: "/data"}}
 				case "create first":
 					md.appConfig.HostDedicationID = "new-host"
@@ -91,8 +91,25 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 
 					return nil
 				}
+				var staged *fly.Machine
+				client.RefreshLeaseFunc = func(_ context.Context, _, id string, _ *int, nonce string) (*fly.MachineLease, error) {
+					if id == "replacement" && nonce == "new-lease" {
+						return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: "v2", ExpiresAt: time.Now().Add(time.Minute).Unix()}}, nil
+					}
+
+					return nil, errors.New("unexpected grant")
+				}
+				client.DeleteMetadataFunc = func(_ context.Context, _, id, key string) error {
+					require.Equal(t, "replacement", id)
+					delete(staged.Config.Metadata, key)
+
+					return nil
+				}
 				client.StartFunc = func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
 					calls = append(calls, "start")
+					if kind == "detach interrupted" {
+						return nil, &unrecoverableError{err: errors.New("start failed")}
+					}
 
 					return &fly.MachineStartResponse{}, nil
 				}
@@ -103,12 +120,15 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				}
 				client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
 					calls = append(calls, "launch:"+in.Region)
-					if kind == "detach" || kind == "detach allowed" {
+					if kind == "detach" || kind == "detach allowed" || kind == "detach interrupted" {
 						require.True(t, in.SkipLaunch && in.SkipServiceRegistration)
 						require.Empty(t, in.Config.Mounts)
+						require.Equal(t, old.ID, in.Config.Metadata[stagedGroupKey])
 					}
-					if kind == "retained volume" || kind == "detach allowed" {
-						return &fly.Machine{ID: "replacement", Config: in.Config, LeaseNonce: "new-lease"}, nil
+					if kind == "retained volume" || kind == "detach allowed" || kind == "detach interrupted" {
+						staged = &fly.Machine{ID: "replacement", Config: in.Config, LeaseNonce: "new-lease", Version: "v2", Cordoned: in.SkipServiceRegistration, State: "stopped"}
+
+						return staged, nil
 					}
 
 					return nil, refusal
@@ -121,8 +141,17 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				require.Equal(t, "xyz", input.Region)
 				err = md.updateExistingMachines(ctx, []*machineUpdateEntry{{leasableMachine: md.machineSet.GetMachines()[0], launchInput: input}})
 				switch kind {
+				case "detach interrupted":
+					require.ErrorContains(t, err, "start failed")
+					require.Contains(t, calls, "destroy")
+					retry := testMachineDeploymentForSetMachines(t, "immediate", []*fly.Machine{staged}, nil)
+					require.NoError(t, retry.setMachinesForDeployment(ctx))
+					require.ErrorContains(t, retry.checkPrimaryRegion(ctx), "staged to replace")
+
+					return
 				case "detach allowed":
 					require.NoError(t, err)
+					require.Empty(t, staged.GetMetadataByKey(stagedGroupKey))
 					want := []string{"regions", "launch:xyz", "wait", "destroy", "start", "uncordon", "release"}
 					if retries > 0 {
 						// Recovery releases the batch's original lease as well.
@@ -737,7 +766,7 @@ func TestDeprecatedRegionInterruptedGroup(t *testing.T) {
 }
 
 func TestDeprecatedRegionRollingCancellation(t *testing.T) {
-	for _, kind := range []string{"queued", "in flight", "user"} {
+	for _, kind := range []string{"queued", "in flight", "user", "spot cutover", "spot launch failed"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(withQuietIOStreams(t.Context()), 5*time.Second)
 			defer cancel()
@@ -748,6 +777,10 @@ func TestDeprecatedRegionRollingCancellation(t *testing.T) {
 			a := machines[0]
 			a.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "worker"
 			a.Config.Spot, a.Region = &fly.MachineSpot{MaxPriceFraction: 0.5}, "xyz"
+			spot := kind == "spot cutover" || kind == "spot launch failed"
+			if spot {
+				machines[2].Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
+			}
 			md := testMachineDeploymentForSetMachines(t, "rolling", machines, nil)
 			md.appConfig.HTTPService = nil
 			md.appConfig.Processes = map[string]string{"app": "run", "worker": "work"}
@@ -798,17 +831,40 @@ func TestDeprecatedRegionRollingCancellation(t *testing.T) {
 
 				return nil, errors.New("deploys to this host are temporarily disabled")
 			}
-			client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+			var launched bool
+			launchErr := errors.New("permanent launch failure after delete")
+			client.LaunchFunc = func(c context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+				if spot {
+					_, bounded := c.Deadline()
+					launched = c.Err() == nil && bounded && in.Region == "ord" && in.Config.Spot != nil && !in.SkipLaunch
+					if kind == "spot launch failed" {
+						return nil, launchErr
+					}
+
+					return &fly.Machine{ID: "next", Region: in.Region, Config: in.Config, State: "started", LeaseNonce: "new"}, c.Err()
+				}
+
 				return &fly.Machine{ID: "staged", Region: in.Region, Config: in.Config, State: "stopped", LeaseNonce: "new"}, nil
 			}
 			client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error {
 				close(deleting)
 				<-cutover.Done()
+				if spot {
+					return nil
+				}
+
 				return flaps.ErrFlapsNotFound
 			}
 			require.NoError(t, md.setMachinesForDeployment(ctx))
 			err := md.deployMachinesApp(ctx)
-			require.ErrorContains(t, err, "leaving replacement staged stopped and cordoned")
+			if spot {
+				require.True(t, launched, "replacement launch must survive sibling cancellation after DELETE")
+				if kind == "spot launch failed" {
+					require.ErrorIs(t, err, launchErr)
+				}
+			} else {
+				require.ErrorContains(t, err, "leaving replacement staged stopped and cordoned")
+			}
 			if kind == "user" {
 				require.ErrorIs(t, err, context.Canceled)
 			} else {

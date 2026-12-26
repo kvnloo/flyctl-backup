@@ -218,6 +218,7 @@ func (md *machineDeployment) checkReplacementRegion(ctx context.Context, id, reg
 		return &unrecoverableError{err: err}
 	}
 	err = fmt.Errorf("replacing Machine %s would destroy it before creating its replacement in deprecated region %s", id, region)
+	const oneAtATime = "If several Machines need replacement, wait for other deploys to finish and deploy one at a time with `--only-machines ID --process-groups GROUP`. "
 
-	return &unrecoverableError{err: flyerr.Expected(flyerr.WithSuggestion(err, replacementRegionAdvice))}
+	return &unrecoverableError{err: flyerr.Expected(flyerr.WithSuggestion(err, oneAtATime+replacementRegionAdvice))}
 }
