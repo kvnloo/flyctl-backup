@@ -1481,6 +1481,9 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 			return nil, flyerr.WithSuggestion(errors.New("cannot safely stage this process group stopped before removing the old Machine"), "Deploy the new group separately with `fly deploy --process-groups NEW_GROUP` if both groups can run together. "+regionAdvice(ctx))
 		}
 		cfg.Metadata[stagedGroupKey] = options.stageFor
+		if md.releaseId != "" {
+			cfg.Metadata[composeReplacementReleaseKey] = md.releaseId
+		}
 		launchInput.SkipLaunch = true
 		launchInput.SkipServiceRegistration = true
 	}
@@ -1515,7 +1518,13 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 		// canaries launch concurrently and are removed before updates.
 		md.retainMachineRegion(m.Machine)
 	}
-	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(ctx))
+	refreshCtx := ctx
+	if options.stageFor != "" {
+		// finishLaunch stops the refresh. Keep the lease if the caller
+		// cancels while the old Machine is being removed.
+		refreshCtx = context.WithoutCancel(ctx)
+	}
+	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(refreshCtx))
 	lm := &groupMachine{
 		LeasableMachine: machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m.Machine, false, m.expiresAt),
 		skipLaunch:      launchInput.SkipLaunch,
