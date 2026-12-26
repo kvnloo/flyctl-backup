@@ -104,6 +104,13 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stage.ready = true
 	}
 
+	// Match the background renewal interval even for a long --lease-timeout.
+	duration := deploymentLeaseDuration(&md.leaseTimeout)
+	if detaching && !stage.destroyed {
+		if _, err := md.renewLaunchLease(ctx, &replacement, duration); err != nil {
+			return nil, err
+		}
+	}
 	// Honor cancellation before DELETE. Once it starts, a sibling failure
 	// must not leave the replacement stopped and cordoned.
 	if err := ctx.Err(); err != nil && !stage.destroyed {
@@ -116,11 +123,6 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
-	if detaching {
-		if _, err := md.renewGroupLease(ctx, &replacement); err != nil {
-			return nil, err
-		}
-	}
 	md.replacements.cutover(originalID, &replacement)
 	if !stage.destroyed {
 		destroy := func(ctx context.Context) error {
@@ -166,7 +168,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 
 	if !input.SkipLaunch && !stage.started {
 		if detaching {
-			if _, err := md.renewGroupLease(ctx, stage.machineWithLease(replacement.LeaseNonce)); err != nil {
+			if _, err := md.renewLaunchLease(ctx, stage.machineWithLease(replacement.LeaseNonce), duration); err != nil {
 				return nil, err
 			}
 		}
@@ -176,7 +178,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stage.started = true
 	}
 	if detaching {
-		if _, err := md.renewGroupLease(ctx, stage.machineWithLease(replacement.LeaseNonce)); err != nil {
+		if _, err := md.renewLaunchLease(ctx, stage.machineWithLease(replacement.LeaseNonce), duration); err != nil {
 			return nil, err
 		}
 	}

@@ -111,7 +111,7 @@ func (md *machineDeployment) recoverGroupMachine(ctx context.Context, input fly.
 
 	// Only the original response could prove ownership of the create lease.
 	// Wait out that short grant and acquire our own on the same version.
-	lease, leaseErr := md.groupLease(lookup, found.ID, "")
+	lease, leaseErr := md.groupLease(lookup, found.ID, "", int(DefaultLeaseTtl.Seconds()))
 	if leaseErr != nil {
 		return nil, fmt.Errorf("acquire lease on recovered Machine %s: %w", found.ID, leaseErr)
 	}
@@ -269,7 +269,7 @@ func releaseGroupLease(ctx context.Context, lm machine.LeasableMachine) error {
 // A lost lease response can leave a live grant. An empty nonce can only
 // acquire a free lease, so wait out conflicts without adopting a read nonce.
 // Reserve time for a second acquisition and confirmation within the lookup.
-func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (*fly.MachineLease, error) {
+func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string, ttl int) (*fly.MachineLease, error) {
 	if nonce != "" {
 		// Direct launches can renew outside the bounded recovery lookup.
 		var cancel context.CancelFunc
@@ -277,7 +277,6 @@ func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (
 		defer cancel()
 	}
 	deadline, _ := ctx.Deadline()
-	ttl := int(DefaultLeaseTtl.Seconds())
 	for ctx.Err() == nil {
 		if nonce == "" {
 			ttl = min(ttl, max(2, int(time.Until(deadline)/(3*time.Second))))
@@ -301,10 +300,14 @@ func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (
 // Refresh only a grant obtained from a successful create or lease request.
 // Matching the returned version also catches a change during a slow create.
 func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine) (time.Time, error) {
+	return md.renewLaunchLease(ctx, m, DefaultLeaseTtl)
+}
+
+func (md *machineDeployment) renewLaunchLease(ctx context.Context, m *fly.Machine, duration time.Duration) (time.Time, error) {
 	if m.LeaseNonce == "" {
 		return time.Time{}, fmt.Errorf("missing lease on Machine %s", m.ID)
 	}
-	grant, err := md.groupLease(ctx, m.ID, m.LeaseNonce)
+	grant, err := md.groupLease(ctx, m.ID, m.LeaseNonce, int(duration.Seconds()))
 	if err != nil {
 		return time.Time{}, fmt.Errorf("refresh lease on Machine %s: %w", m.ID, err)
 	}

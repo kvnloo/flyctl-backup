@@ -21,14 +21,15 @@ import (
 
 func TestDeprecatedRegionReplacement(t *testing.T) {
 	for _, retries := range []int{0, 1} {
-		for _, kind := range []string{"spot", "detach", "detach allowed", "detach interrupted", "create first", "lookup failed", "retained volume"} {
+		for _, kind := range []string{"spot", "detach", "detach allowed", "detach interrupted", "detach canceled", "create first", "lookup failed", "retained volume"} {
 			if retries != 0 && kind == "retained volume" {
 				continue
 			}
 			t.Run(fmt.Sprintf("%s/retries=%d", kind, retries), func(t *testing.T) {
 				cmd := New()
 				require.NoError(t, cmd.ParseFlags([]string{"--yes"}))
-				ctx := flagctx.NewContext(withQuietIOStreams(t.Context()), cmd.Flags())
+				ctx, cancel := context.WithCancel(flagctx.NewContext(withQuietIOStreams(t.Context()), cmd.Flags()))
+				defer cancel()
 				old := testFlyLaunchMachine(t.Name())
 				old.Region, old.HostStatus, old.Config.Image = "xyz", fly.HostStatusOk, "old"
 				t.Cleanup(func() { healthChecksPassed.Delete(old.ID) })
@@ -42,7 +43,7 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				case "spot", "lookup failed":
 					old.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
 					md.appConfig.HostDedicationID = "new-host"
-				case "detach", "detach allowed", "detach interrupted", "retained volume":
+				case "detach", "detach allowed", "detach interrupted", "detach canceled", "retained volume":
 					old.Config.Mounts = []fly.MachineMount{{Volume: "vol_old", Name: "data", Path: "/data"}}
 				case "create first":
 					md.appConfig.HostDedicationID = "new-host"
@@ -92,9 +93,17 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 					return nil
 				}
 				var staged *fly.Machine
-				client.RefreshLeaseFunc = func(_ context.Context, _, id string, _ *int, nonce string) (*fly.MachineLease, error) {
+				client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
 					if id == "replacement" && nonce == "new-lease" {
-						return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: "v2", ExpiresAt: time.Now().Add(time.Minute).Unix()}}, nil
+						if kind == "detach canceled" {
+							cancel()
+						}
+						if *ttl != int(md.leaseTimeout.Seconds()) {
+							t.Errorf("replacement refresh requested %ds, want %s", *ttl, md.leaseTimeout)
+						}
+						expiry := time.Now().Add(time.Duration(*ttl) * time.Second)
+
+						return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: "v2", ExpiresAt: expiry.Unix()}}, nil
 					}
 
 					return nil, errors.New("unexpected grant")
@@ -120,12 +129,12 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				}
 				client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
 					calls = append(calls, "launch:"+in.Region)
-					if kind == "detach" || kind == "detach allowed" || kind == "detach interrupted" {
+					if kind == "detach" || kind == "detach allowed" || kind == "detach interrupted" || kind == "detach canceled" {
 						require.True(t, in.SkipLaunch && in.SkipServiceRegistration)
 						require.Empty(t, in.Config.Mounts)
 						require.Equal(t, old.ID, in.Config.Metadata[stagedGroupKey])
 					}
-					if kind == "retained volume" || kind == "detach allowed" || kind == "detach interrupted" {
+					if kind == "retained volume" || kind == "detach allowed" || kind == "detach interrupted" || kind == "detach canceled" {
 						staged = &fly.Machine{ID: "replacement", Config: in.Config, LeaseNonce: "new-lease", Version: "v2", Cordoned: in.SkipServiceRegistration, State: "stopped"}
 
 						return staged, nil
@@ -140,7 +149,14 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				require.True(t, input.RequiresReplacement)
 				require.Equal(t, "xyz", input.Region)
 				err = md.updateExistingMachines(ctx, []*machineUpdateEntry{{leasableMachine: md.machineSet.GetMachines()[0], launchInput: input}})
+				require.Empty(t, input.Config.Metadata[stagedGroupKey], "the next retry may take a different path")
 				switch kind {
+				case "detach canceled":
+					require.NotContains(t, calls, "destroy")
+					require.ErrorIs(t, err, context.Canceled)
+					require.Contains(t, calls, "release")
+
+					return
 				case "detach interrupted":
 					require.ErrorContains(t, err, "start failed")
 					require.Contains(t, calls, "destroy")

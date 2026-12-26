@@ -1283,7 +1283,8 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	// the original as a peer after a lost DELETE or failed launch.
 	e.previousMachine = nil
 	delete(serialPeers(ctx), lm.Machine().ID)
-	current, desired := lm.Machine().GetConfig(), e.launchInput.Config
+	input := *e.launchInput
+	current, desired := lm.Machine().GetConfig(), input.Config
 	createFirst := canCreateFirst(current, desired)
 	if !createFirst {
 		if err := md.checkReplacementRegion(ctx, lm.Machine().ID, e.launchInput.Region); err != nil {
@@ -1296,11 +1297,13 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 				return err
 			}
 			createFirst = true
-			desired.Metadata = lo.Assign(desired.Metadata, map[string]string{stagedGroupKey: lm.Machine().ID})
+			cfg := *desired
+			cfg.Metadata = lo.Assign(desired.Metadata, map[string]string{stagedGroupKey: lm.Machine().ID})
+			input.Config = &cfg
 		}
 	}
 	if createFirst {
-		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
+		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, input)
 		if err != nil {
 			return err
 		}
