@@ -37,7 +37,8 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 				md.appConfig.PrimaryRegion = "ord"
 				md.img, md.deployRetries = "new", retries
 				md.maxConcurrent, md.maxUnavailable = 1, 1
-				md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, time.Hour, time.Second
+				md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, deploymentLeaseRefreshDelay(time.Minute), time.Second
+				md.skipSmokeChecks, md.skipHealthChecks = true, true
 				switch kind {
 				case "spot", "lookup failed":
 					old.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
